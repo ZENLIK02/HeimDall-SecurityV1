@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urljoin, urlparse
 
@@ -13,8 +14,67 @@ import streamlit as st
 from openai import OpenAI
 
 
-SEMGREP_CONFIGS = ["p/secrets", "p/python"]
+SEMGREP_CONFIGS = ["p/default", "p/security-audit", "p/secrets", "p/python", "p/javascript"]
 SEVERITY_RANK = {"ERROR": 0, "WARNING": 1, "INFO": 2}
+SCAN_FILE_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".php",
+    ".java",
+    ".go",
+    ".rb",
+    ".cs",
+    ".html",
+    ".htm",
+    ".vue",
+}
+SUPPLEMENTAL_PATTERNS = [
+    {
+        "rule_id": "heimdall.prototype.sql-string-concat",
+        "severity": "ERROR",
+        "message": "Possible SQL injection: SQL query appears to be built with string formatting or concatenation.",
+        "cwe": "CWE-89",
+        "pattern": re.compile(r"(?i)(select|insert|update|delete).{0,120}(%\s*\(|\+|f['\"]|format\()"),
+    },
+    {
+        "rule_id": "heimdall.prototype.command-injection",
+        "severity": "ERROR",
+        "message": "Possible command injection: process execution may include user-controlled input.",
+        "cwe": "CWE-78",
+        "pattern": re.compile(r"(?i)(os\.system|subprocess\.(run|call|popen)|exec\(|eval\(|shell\s*=\s*true)"),
+    },
+    {
+        "rule_id": "heimdall.prototype.reflected-xss",
+        "severity": "WARNING",
+        "message": "Possible reflected XSS: request/user input appears to be rendered into HTML.",
+        "cwe": "CWE-79",
+        "pattern": re.compile(r"(?i)(request\.(args|form|values|get_json)|innerHTML|dangerouslySetInnerHTML|unsafe_allow_html|render_template_string)"),
+    },
+    {
+        "rule_id": "heimdall.prototype.path-traversal",
+        "severity": "WARNING",
+        "message": "Possible path traversal: user-controlled path may reach file access.",
+        "cwe": "CWE-22",
+        "pattern": re.compile(r"(?i)(open\(|send_file|send_from_directory|read_text\(|write_text\().{0,120}(request|params|query|args|filename|path|name)"),
+    },
+    {
+        "rule_id": "heimdall.prototype.hardcoded-secret",
+        "severity": "ERROR",
+        "message": "Possible hardcoded secret or API key.",
+        "cwe": "CWE-798",
+        "pattern": re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*=\s*['\"][^'\"]{8,}['\"]"),
+    },
+    {
+        "rule_id": "heimdall.prototype.idor",
+        "severity": "WARNING",
+        "message": "Possible IDOR or missing authorization check around user-controlled object access.",
+        "cwe": "CWE-639",
+        "pattern": re.compile(r"(?i)(/user/<|user_id|account_id|document_id|profile_id).{0,160}(get\(|find|filter|query|jsonify|return)"),
+    },
+]
 DEPENDENCY_DIRS = {
     ".git",
     ".hg",
@@ -427,27 +487,32 @@ def safe_extract_zip(uploaded_file, destination):
     return extracted_files, skipped_files
 
 
-def run_semgrep(scan_dir, output_path, configs):
-    command = ["semgrep", "scan"]
+def run_command(command, timeout=180):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout), None
+    except FileNotFoundError:
+        return None, "Semgrep is not installed in this environment."
+    except subprocess.TimeoutExpired:
+        return None, f"Semgrep timed out after {timeout} seconds."
+
+
+def semgrep_command(configs, scan_dir, output_path, use_module=False):
+    command = [sys.executable, "-m", "semgrep", "scan"] if use_module else ["semgrep", "scan"]
     for config in configs:
         command.extend(["--config", config])
-    command.extend(["--json", "-o", str(output_path), str(scan_dir)])
+    command.extend(["--json", "--metrics", "off", "-o", str(output_path), str(scan_dir)])
+    return command
 
-    try:
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=180)
-    except FileNotFoundError:
-        module_command = [sys.executable, "-m", "semgrep", "scan"]
-        for config in configs:
-            module_command.extend(["--config", config])
-        module_command.extend(["--json", "-o", str(output_path), str(scan_dir)])
-        try:
-            completed = subprocess.run(module_command, capture_output=True, text=True, timeout=180)
-        except FileNotFoundError:
-            return None, "Semgrep is not installed in this environment."
-        except subprocess.TimeoutExpired:
-            return None, "Semgrep timed out after 180 seconds."
-    except subprocess.TimeoutExpired:
-        return None, "Semgrep timed out after 180 seconds."
+
+def run_semgrep_once(scan_dir, output_path, configs):
+    if output_path.exists():
+        output_path.unlink()
+
+    completed, error = run_command(semgrep_command(configs, scan_dir, output_path))
+    if error:
+        completed, error = run_command(semgrep_command(configs, scan_dir, output_path, use_module=True))
+    if error:
+        return None, error
 
     if not output_path.exists():
         stderr = completed.stderr.strip() or completed.stdout.strip()
@@ -461,6 +526,100 @@ def run_semgrep(scan_dir, output_path, configs):
         data.setdefault("errors", []).append({"message": stderr or "Semgrep failed."})
 
     return data, None
+
+
+def run_semgrep(scan_dir, output_path, configs):
+    configs = configs or SEMGREP_CONFIGS
+    scan_attempts = [configs]
+    broad_configs = ["p/default", "p/security-audit", "p/secrets", "p/python", "p/javascript", "p/owasp-top-ten"]
+    if set(configs) != set(broad_configs):
+        scan_attempts.append(broad_configs)
+
+    last_data = None
+    last_error = None
+    for attempt in scan_attempts:
+        data, error = run_semgrep_once(scan_dir, output_path, attempt)
+        if error:
+            last_error = error
+            continue
+        last_data = data
+        if data.get("results"):
+            break
+
+    supplemental = run_supplemental_sast(scan_dir)
+    if last_data is None:
+        if supplemental:
+            return {
+                "results": supplemental,
+                "errors": [
+                    {
+                        "message": (
+                            f"Semgrep did not return scan data ({last_error}). "
+                            "Heimdall supplemental SAST patterns were used as a fallback."
+                        )
+                    }
+                ],
+            }, None
+        return None, last_error or "Semgrep did not return scan data."
+
+    if supplemental:
+        existing = {
+            (
+                finding.get("check_id"),
+                finding.get("path"),
+                finding.get("start", {}).get("line"),
+            )
+            for finding in last_data.get("results", [])
+        }
+        for finding in supplemental:
+            key = (finding.get("check_id"), finding.get("path"), finding.get("start", {}).get("line"))
+            if key not in existing:
+                last_data.setdefault("results", []).append(finding)
+        last_data.setdefault("errors", []).append(
+            {
+                "message": (
+                    "Heimdall supplemental SAST patterns were also applied to catch obvious "
+                    "prototype vulnerabilities that Semgrep configs may miss."
+                )
+            }
+        )
+
+    return last_data, None
+
+
+def run_supplemental_sast(scan_dir):
+    findings = []
+    for path in scan_dir.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in SCAN_FILE_EXTENSIONS:
+            continue
+        if set(path.parts) & DEPENDENCY_DIRS:
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line_number, line in enumerate(lines, start=1):
+            for rule in SUPPLEMENTAL_PATTERNS:
+                if rule["pattern"].search(line):
+                    findings.append(
+                        {
+                            "check_id": rule["rule_id"],
+                            "path": str(path),
+                            "start": {"line": line_number, "col": 1},
+                            "extra": {
+                                "severity": rule["severity"],
+                                "message": rule["message"],
+                                "lines": line.strip(),
+                                "metadata": {
+                                    "cwe": rule["cwe"],
+                                    "confidence": "MEDIUM",
+                                    "category": "security",
+                                    "source": "heimdall-supplemental-sast",
+                                },
+                            },
+                        }
+                    )
+    return findings
 
 
 def parse_json_object(raw_text, fallback_label):

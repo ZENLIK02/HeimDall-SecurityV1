@@ -8,6 +8,7 @@ This repository is kept as the prototype snapshot. The full DevSecOps backend, C
 
 - Upload a source-code ZIP for scanning.
 - Run Semgrep with safe default rules.
+- Use supplemental prototype SAST patterns when Semgrep configs miss obvious demo vulnerabilities.
 - Display ranked SAST findings.
 - Select one finding for validation.
 - Generate AI-assisted validation payloads.
